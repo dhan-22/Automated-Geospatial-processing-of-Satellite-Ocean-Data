@@ -75,3 +75,61 @@ def regrid_to_025(
         method="linear",
     )
     return regridded
+
+import xarray as xr
+
+
+def regrid_to_quarter_degree(
+    da: xr.DataArray,
+    target_grid: tuple[np.ndarray, np.ndarray] | xr.Dataset | dict,
+) -> xr.DataArray:
+  """Performs 2D bilinear interpolation on a DataArray to a uniform 0.25-degree grid."""
+  if not isinstance(da, xr.DataArray):
+    raise TypeError(f"Expected input 'da' to be xr.DataArray, got {type(da)}")
+
+  # 1. Normalize coordinate aliases on the input DataArray to 'lat' and 'lon'
+  rename_map = {}
+  for coord in da.coords:
+    name_lower = str(coord).lower()
+    if name_lower in ("latitude", "nav_lat", "y") and coord != "lat":
+      rename_map[coord] = "lat"
+    elif name_lower in ("longitude", "nav_lon", "x") and coord != "lon":
+      rename_map[coord] = "lon"
+
+  work_da = da.rename(rename_map) if rename_map else da
+
+  if "lat" not in work_da.coords or "lon" not in work_da.coords:
+    raise ValueError(
+        f"Input DataArray must contain latitude and longitude coordinates. Found: {list(work_da.coords)}"
+    )
+
+  # 2. Sort ascending to prevent interpolation issues with descending satellite latitudes
+  work_da = work_da.sortby("lat").sortby("lon")
+
+  # 3. Extract target coordinates (handles Person 1's tuple output, Dataset, or dict)
+  if isinstance(target_grid, tuple) and len(target_grid) == 2:
+    target_lat, target_lon = target_grid
+  elif isinstance(target_grid, (xr.Dataset, xr.DataArray)):
+    target_lat = target_grid.coords.get("lat", target_grid.coords.get("latitude"))
+    target_lon = target_grid.coords.get("lon", target_grid.coords.get("longitude"))
+  elif isinstance(target_grid, dict):
+    target_lat = target_grid.get("lat", target_grid.get("latitude"))
+    target_lon = target_grid.get("lon", target_grid.get("longitude"))
+  else:
+    raise TypeError(f"Unsupported target_grid type: {type(target_grid)}")
+
+  if target_lat is None or target_lon is None:
+    raise ValueError("target_grid must provide valid lat and lon arrays.")
+
+  # 4. Perform 2D bilinear interpolation
+  regridded_da = work_da.interp(
+      lat=target_lat,
+      lon=target_lon,
+      method="linear",
+      kwargs={"fill_value": "extrapolate"},
+  )
+
+  # 5. Preserve original metadata attributes
+  regridded_da.attrs = da.attrs.copy()
+
+  return regridded_da
