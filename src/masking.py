@@ -4,6 +4,7 @@ import numpy as np
 from pathlib import Path
 from rasterio.features import rasterize
 from rasterio.transform import from_origin
+import xarray as xr
 
 def load_coastline_boundaries(shapefile_path: str) -> gpd.GeoDataFrame:
     """
@@ -154,3 +155,106 @@ def create_binary_ocean_mask(geometries, target_grid) -> np.ndarray:
         raise ValueError("Ocean mask contains no ocean pixels.")
 
     return ocean_mask
+
+
+
+
+def apply_ocean_mask(
+    regridded_da: xr.DataArray,
+    binary_mask: np.ndarray,
+) -> xr.DataArray:
+  """Apply a 2D binary ocean mask (1=Ocean, 0=Land) to a regridded DataArray,
+
+  converting all land pixels to NaN via element-wise multiplication.
+
+  Parameters
+  ----------
+  regridded_da : xr.DataArray
+      Regridded satellite DataArray with spatial dimensions ('lat', 'lon') of
+      shape (81, 61) (or 3D with a leading 'time' dimension).
+  binary_mask : np.ndarray
+      2D binary array of shape (81, 61) where 1 represents ocean and 0
+      represents land.
+
+  Returns
+  -------
+  xr.DataArray
+      Masked DataArray where ocean values are preserved and land pixels are NaN.
+  """
+  # 1. Validate inputs
+  if not isinstance(regridded_da, xr.DataArray):
+    raise TypeError(
+        f"Expected 'regridded_da' to be xr.DataArray, got {type(regridded_da)}"
+    )
+
+  mask_arr = np.asarray(binary_mask)
+  if mask_arr.ndim != 2 or mask_arr.shape != (81, 61):
+    raise ValueError(
+        f"Expected 'binary_mask' to have shape (81, 61), got {mask_arr.shape}"
+    )
+
+  if not set(np.unique(mask_arr)).issubset({0, 1}):
+    raise ValueError(
+        "binary_mask must contain only binary values (1 for ocean, 0 for land)."
+    )
+
+  # 2. Verify spatial dimensions match the (81, 61) mask
+  lat_name = next(
+      (c for c in ("lat", "latitude") if c in regridded_da.dims), None
+  )
+  lon_name = next(
+      (c for c in ("lon", "longitude") if c in regridded_da.dims), None
+  )
+
+  if lat_name is None or lon_name is None:
+    raise ValueError(
+        f"regridded_da must have latitude and longitude dimensions. Found: {regridded_da.dims}"
+    )
+
+  if (
+      regridded_da.sizes[lat_name] != 81
+      or regridded_da.sizes[lon_name] != 61
+  ):
+    raise ValueError(
+        f"regridded_da spatial shape ({regridded_da.sizes[lat_name]}, {regridded_da.sizes[lon_name]}) "
+        "does not match binary_mask shape (81, 61)."
+    )
+
+  # 3. Convert binary mask to float where 1.0 = Ocean and np.nan = Land
+  # Multiplying by 0 leaves 0.0 on land instead of NaN; replacing 0 with np.nan
+  # ensures element-wise matrix multiplication sets every land pixel to NaN.
+  nan_multiplier = np.where(mask_arr == 1, 1.0, np.nan)
+
+  mask_da = xr.DataArray(
+      nan_multiplier,
+      coords={
+          lat_name: regridded_da[lat_name],
+          lon_name: regridded_da[lon_name],
+      },
+      dims=[lat_name, lon_name],
+  )
+
+  # 4. Perform element-wise multiplication (broadcasts cleanly over 'time' if 3D)
+  masked_da = regridded_da * mask_da
+
+  # 5. Preserve original metadata attributes
+  masked_da.attrs = regridded_da.attrs.copy()
+
+  # 6. Assertions to verify complete land removal and ocean preservation
+  land_indices = mask_arr == 0
+  ocean_indices = mask_arr == 1
+
+  # Check across 2D or 3D (time, lat, lon) arrays
+  masked_values = masked_da.transpose(..., lat_name, lon_name).values
+  orig_values = regridded_da.transpose(..., lat_name, lon_name).values
+
+  assert np.all(
+      np.isnan(masked_values[..., land_indices])
+  ), "Land removal failed: non-NaN values remain on land pixels."
+  assert np.allclose(
+      masked_values[..., ocean_indices],
+      orig_values[..., ocean_indices],
+      equal_nan=True,
+  ), "Ocean values were altered during masking."
+
+  return masked_da
