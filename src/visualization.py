@@ -7,9 +7,19 @@ for the Bay of Bengal.
 """
 
 import io
+from pathlib import Path
+
 import numpy as np
 import xarray as xr
 import matplotlib.pyplot as plt
+
+from src.ingestion import load_ocean_dataset, slice_bay_of_bengal
+from src.regrid import regrid_to_025, create_target_grid
+from src.masking import (
+    load_coastline_boundaries,
+    create_binary_ocean_mask,
+    apply_ocean_mask,
+)
 
 
 # ==========================================================
@@ -38,41 +48,22 @@ EXPECTED_GRID_SHAPES = {
 # ==========================================================
 
 def resolve_lat_lon_names(da):
-    """
-    Identify latitude and longitude coordinates.
-    Uses coordinate names and metadata.
-    """
+    """Identify latitude and longitude coordinates."""
 
-    lat_name = None
-    lon_name = None
+    lat_name = next(
+        (name for name in LATITUDE_ALIASES if name in da.coords),
+        None
+    )
 
-    for name in LATITUDE_ALIASES:
-        if name in da.coords:
-            coord = da.coords[name]
-
-            if (
-                coord.attrs.get("standard_name") == "latitude"
-                or "north" in coord.attrs.get("units", "").lower()
-                or name in ("latitude", "lat", "nav_lat")
-            ):
-                lat_name = name
-                break
-
-    for name in LONGITUDE_ALIASES:
-        if name in da.coords:
-            coord = da.coords[name]
-
-            if (
-                coord.attrs.get("standard_name") == "longitude"
-                or "east" in coord.attrs.get("units", "").lower()
-                or name in ("longitude", "lon", "nav_lon")
-            ):
-                lon_name = name
-                break
+    lon_name = next(
+        (name for name in LONGITUDE_ALIASES if name in da.coords),
+        None
+    )
 
     if lat_name is None or lon_name is None:
         raise ValueError(
-            "Latitude or longitude coordinates were not found."
+            f"Latitude or longitude coordinates not found. "
+            f"Available coordinates: {list(da.coords)}"
         )
 
     return lat_name, lon_name
@@ -84,7 +75,10 @@ def resolve_lat_lon_names(da):
 
 def prepare_data(da):
     """
-    Prepare raw or processed Xarray DataArray for plotting.
+    Prepare an Xarray DataArray for 2D visualization.
+
+    Selects the first available time/depth index
+    and retains only latitude and longitude dimensions.
     """
 
     if not isinstance(da, xr.DataArray):
@@ -92,15 +86,14 @@ def prepare_data(da):
 
     lat_name, lon_name = resolve_lat_lon_names(da)
 
-    # Remove singleton dimensions such as time and depth
-    da = da.squeeze(drop=True)
+    # Select the first index of all non-spatial dimensions
+    extra_dims = [
+        dim for dim in da.dims
+        if dim not in (lat_name, lon_name)
+    ]
 
-    # Ensure only latitude and longitude dimensions remain
-    if set(da.dims) != {lat_name, lon_name}:
-        raise ValueError(
-            "Data must contain only latitude and longitude "
-            "dimensions after removing singleton dimensions."
-        )
+    for dim in extra_dims:
+        da = da.isel({dim: 0})
 
     # Arrange dimensions consistently
     da = da.transpose(lat_name, lon_name)
@@ -109,18 +102,12 @@ def prepare_data(da):
     da = da.sortby(lat_name)
     da = da.sortby(lon_name)
 
-    # Bay of Bengal boundaries
-    min_lat = BAY_OF_BENGAL_EXTENT["min_lat"]
-    max_lat = BAY_OF_BENGAL_EXTENT["max_lat"]
-    min_lon = BAY_OF_BENGAL_EXTENT["min_lon"]
-    max_lon = BAY_OF_BENGAL_EXTENT["max_lon"]
-
-    # Select the study region
+    # Extract Bay of Bengal
     da = da.where(
-        (da[lat_name] >= min_lat) &
-        (da[lat_name] <= max_lat) &
-        (da[lon_name] >= min_lon) &
-        (da[lon_name] <= max_lon),
+        (da[lat_name] >= BAY_OF_BENGAL_EXTENT["min_lat"]) &
+        (da[lat_name] <= BAY_OF_BENGAL_EXTENT["max_lat"]) &
+        (da[lon_name] >= BAY_OF_BENGAL_EXTENT["min_lon"]) &
+        (da[lon_name] <= BAY_OF_BENGAL_EXTENT["max_lon"]),
         drop=True
     )
 
@@ -137,9 +124,7 @@ def prepare_data(da):
 # ==========================================================
 
 def get_variable_info(da, variable_name=None):
-    """
-    Identify the ocean variable and obtain its display label and units.
-    """
+    """Identify ocean variable, display label and units."""
 
     name = variable_name or da.name or "Ocean Variable"
     name_lower = name.lower()
@@ -182,14 +167,11 @@ def get_variable_info(da, variable_name=None):
 # ==========================================================
 
 def clean_data(da):
-    """
-    Handle NaN, infinite and extremely large invalid values.
-    """
+    """Handle NaN, infinite and extremely large values."""
 
     values = da.astype(float)
 
     values = values.where(np.isfinite(values))
-
     values = values.where(np.abs(values) < 1e15)
 
     return values
@@ -200,9 +182,7 @@ def clean_data(da):
 # ==========================================================
 
 def validate_processed_grid(processed_da, resolution=0.25):
-    """
-    Validate the expected processed grid shape.
-    """
+    """Validate the expected processed grid shape."""
 
     if resolution not in EXPECTED_GRID_SHAPES:
         raise ValueError(
@@ -231,36 +211,9 @@ def plot_comparative_heatmaps(
     cmap=None,
     figsize=(15, 6)
 ):
-    """
-    Generate side-by-side comparative heatmaps.
+    """Generate side-by-side comparative heatmaps."""
 
-    Parameters:
-        raw_da:
-            Original satellite DataArray.
-
-        processed_da:
-            Regridded and coastline-masked DataArray.
-
-        variable_name:
-            Name of the ocean variable.
-
-        title:
-            Optional overall figure title.
-
-        resolution:
-            Target grid resolution (0.1, 0.25 or 0.5).
-
-        cmap:
-            Optional custom Matplotlib colour map.
-
-        figsize:
-            Figure dimensions.
-
-    Returns:
-        Matplotlib Figure.
-    """
-
-    # Prepare raw and processed data
+    # Prepare both datasets
     raw, raw_lat, raw_lon = prepare_data(raw_da)
 
     processed, processed_lat, processed_lon = prepare_data(
@@ -280,16 +233,14 @@ def plot_comparative_heatmaps(
         cmap = default_cmap
 
     # Clean invalid values
-    raw_values = clean_data(raw)
-    processed_values = clean_data(processed)
+    raw_values = clean_data(raw).values
+    processed_values = clean_data(processed).values
 
     # Extract valid values
-    raw_array = raw_values.values
-    processed_array = processed_values.values
+    raw_valid = raw_values[np.isfinite(raw_values)]
 
-    raw_valid = raw_array[np.isfinite(raw_array)]
-    processed_valid = processed_array[
-        np.isfinite(processed_array)
+    processed_valid = processed_values[
+        np.isfinite(processed_values)
     ]
 
     if raw_valid.size == 0 or processed_valid.size == 0:
@@ -317,14 +268,11 @@ def plot_comparative_heatmaps(
         constrained_layout=True
     )
 
-    # ------------------------------------------------------
-    # RAW DATA HEATMAP
-    # ------------------------------------------------------
-
+    # RAW DATA
     raw_plot = axes[0].pcolormesh(
         raw[raw_lon].values,
         raw[raw_lat].values,
-        raw_array,
+        raw_values,
         cmap=cmap,
         shading="auto",
         vmin=vmin,
@@ -341,14 +289,11 @@ def plot_comparative_heatmaps(
         label=f"{label} ({units})"
     )
 
-    # ------------------------------------------------------
-    # PROCESSED DATA HEATMAP
-    # ------------------------------------------------------
-
+    # PROCESSED DATA
     processed_plot = axes[1].pcolormesh(
         processed[processed_lon].values,
         processed[processed_lat].values,
-        processed_array,
+        processed_values,
         cmap=cmap,
         shading="auto",
         vmin=vmin,
@@ -368,10 +313,7 @@ def plot_comparative_heatmaps(
         label=f"{label} ({units})"
     )
 
-    # ------------------------------------------------------
-    # GEOGRAPHICAL DISPLAY SETTINGS
-    # ------------------------------------------------------
-
+    # GEOGRAPHICAL SETTINGS
     for ax in axes:
 
         ax.set_xlim(
@@ -403,9 +345,7 @@ def plot_comparative_heatmaps(
 # ==========================================================
 
 def close_figure(fig):
-    """
-    Close a Matplotlib figure.
-    """
+    """Close a Matplotlib figure."""
 
     plt.close(fig)
 
@@ -415,9 +355,7 @@ def close_figure(fig):
 # ==========================================================
 
 def fig_to_png_bytes(fig, dpi=150):
-    """
-    Convert a Matplotlib figure into PNG bytes.
-    """
+    """Convert Matplotlib figure into PNG bytes."""
 
     buffer = io.BytesIO()
 
@@ -431,3 +369,162 @@ def fig_to_png_bytes(fig, dpi=150):
     buffer.seek(0)
 
     return buffer.getvalue()
+
+
+# ==========================================================
+# 10. COMPLETE DATA LOADING AND PROCESSING PIPELINE
+# ==========================================================
+
+def generate_comparison(
+    file_path,
+    variable_name,
+    shapefile_path="data/vectors/ne_10m_land/ne_10m_land.shp"
+):
+    """
+    Load raw ocean data, extract Bay of Bengal,
+    regrid, apply ocean mask and generate comparison.
+    """
+
+    # 1. Load original dataset
+    raw_da = load_ocean_dataset(
+        file_path,
+        variable_name
+    )
+
+    # 2. Extract Bay of Bengal
+    bob_da = slice_bay_of_bengal(raw_da)
+
+    # 3. Create fixed 0.25-degree grid
+    target_grid = create_target_grid()
+
+    # 4. Regrid original data
+    regridded_da = regrid_to_025(
+        bob_da,
+        use_fixed_bob_grid=True
+    )
+
+    # 5. Load coastline boundaries
+    boundaries = load_coastline_boundaries(
+        shapefile_path
+    )
+
+    # 6. Create binary ocean mask
+    binary_mask = create_binary_ocean_mask(
+        boundaries.geometry,
+        target_grid
+    )
+
+    # 7. Apply ocean mask
+    processed_da = apply_ocean_mask(
+        regridded_da,
+        binary_mask
+    )
+
+    # 8. Generate comparative heatmaps
+    fig = plot_comparative_heatmaps(
+        bob_da,
+        processed_da,
+        variable_name=variable_name
+    )
+
+    return fig
+
+
+# ==========================================================
+# 11. GENERATE COMPARISONS FOR ALL DATASETS
+# ==========================================================
+
+def generate_all_comparisons():
+
+    datasets = {
+        "salinity": (
+            "data/raw/sea _water_salinity(1).nc",
+            "so"
+        ),
+
+        "ocean_temperature": (
+            "data/raw/cmems_mod_glo_phy_my_0.083deg_P1D-m_1792344804309.nc",
+            "thetao"
+        ),
+
+        "sea_floor_temperature": (
+            "data/raw/sea_floor_temperature.nc",
+            "thetao"
+        ),
+
+        "wind_u": (
+            "data/raw/sea_surface_wind.nc",
+            "u"
+        ),
+
+        "wind_v": (
+            "data/raw/sea_surface_wind.nc",
+            "v"
+        ),
+
+        "wind_w": (
+            "data/raw/sea_surface_wind.nc",
+            "w"
+        )
+    }
+
+    output_dir = Path("data/processed")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    successful = []
+    failed = []
+
+    for name, (file_path, variable) in datasets.items():
+
+        print(f"\nProcessing {name}...")
+
+        fig = None
+
+        try:
+
+            fig = generate_comparison(
+                file_path=file_path,
+                variable_name=variable
+            )
+
+            output_path = output_dir / f"{name}_comparison.png"
+
+            fig.savefig(
+                output_path,
+                dpi=150,
+                bbox_inches="tight"
+            )
+
+            successful.append(name)
+
+            print(f"SUCCESS: Saved {output_path}")
+
+        except Exception as e:
+
+            failed.append((name, str(e)))
+
+            print(f"FAILED: {name}")
+            print(f"Reason: {e}")
+
+        finally:
+
+            if fig is not None:
+                close_figure(fig)
+
+    # FINAL SUMMARY
+    print("\n===================================")
+    print("COMPARISON GENERATION SUMMARY")
+    print("===================================")
+
+    print(f"Successful: {len(successful)}")
+    print(f"Failed: {len(failed)}")
+
+    print("\nSuccessful datasets:")
+    for name in successful:
+        print("-", name)
+
+    print("\nFailed datasets:")
+    for name, error in failed:
+        print(f"- {name}: {error}")
+
+    print("\nCheck the data/processed folder.")
